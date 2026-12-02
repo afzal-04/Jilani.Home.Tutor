@@ -64,6 +64,18 @@ function normalizeSubject(sub: string): string {
     .join(',');
 }
 
+function normalizeName(name: string): string {
+  return (name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function monthLabelFromDateStr(dateStr: string, fallback: Date): string {
+  const [y, m] = (dateStr || '').split('-').map(Number);
+  if (y && m) {
+    return new Date(y, m - 1, 1).toLocaleString('en-IN', { month: 'long', year: 'numeric' });
+  }
+  return fallback.toLocaleString('en-IN', { month: 'long', year: 'numeric' });
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -300,45 +312,96 @@ export async function POST(req: NextRequest) {
     const distinctLabels = new Set(classesWithCycle.map(a => a.cycle.label));
     const cycleLabel = distinctLabels.size === 1 ? Array.from(distinctLabels)[0] : 'Current Billing Cycle';
 
-    // 4) Fee status for the selected cycle's calendar month — amount owed and
-    //    payment status ONLY.  Deliberately never selecting tutorFee or
-    //    profit here; a parent should never see what the tutor is paid.
-    //    We derive the calendar month from the (possibly offset) cycle start.
-    const anyClassCycle = classesWithCycle[0]?.cycle;
-    let feeMonthLabel: string;
-    if (anyClassCycle) {
-      const cycleStartDate = new Date(anyClassCycle.startStr);
-      feeMonthLabel = cycleStartDate.toLocaleString('en-IN', { month: 'long', year: 'numeric' });
-    } else {
-      feeMonthLabel = now.toLocaleString('en-IN', { month: 'long', year: 'numeric' });
+    // 4) Fee status for the selected cycle — amount owed and payment status ONLY.
+    //    Deliberately never selecting tutorFee or profit here; a parent should
+    //    never see what the tutor is paid.
+    //
+    //    Name matching is normalized (trim + lowercase + collapse spaces) so
+    //    casing or trailing-space differences between `parents`, `classes`, and
+    //    `fees` (e.g. "Aanji singh" vs "aanji Singh", "Avradeep Sarkar" vs
+    //    "Avradeep Sarkar ") still match reliably.
+    //    On the current cycle (cycleOffset === 0), we also check all pending
+    //    fees for the parent so any unpaid balance (even if billed under the
+    //    next/previous calendar month) is never hidden as "Cleared".
+    const candidateFeeNames = new Set<string>(
+      [
+        parentDocStudent,
+        parentDocName,
+        ...allAssignmentDocs.map((a: any) => a.studentName),
+        ...allAssignmentDocs.map((a: any) => a.parentName),
+      ]
+        .map(n => normalizeName(n || ''))
+        .filter(Boolean)
+    );
+
+    const cycleMonths = Array.from(
+      new Set(
+        classesWithCycle.length > 0
+          ? classesWithCycle.map(a => monthLabelFromDateStr(a.cycle.startStr, now))
+          : [now.toLocaleString('en-IN', { month: 'long', year: 'numeric' })]
+      )
+    );
+
+    const feeQueries: Promise<FirebaseFirestore.QuerySnapshot>[] = cycleMonths.map(month =>
+      db.collection('fees').where('month', '==', month).get()
+    );
+    if (cycleOffset === 0) {
+      feeQueries.push(
+        db.collection('fees').where('paymentStatus', '==', 'pending').get()
+      );
     }
 
-    const feeSnaps = await Promise.all(studentNames.map(name =>
-      db.collection('fees').where('parentName', '==', name).where('month', '==', feeMonthLabel).get()
-    ));
-
-    // Aggregate per-student: sum amounts, derive combined payment status
-    // (pending if any entry is pending, received/paid otherwise).
-    // This deliberately hides the per-tutor breakdown from the parent.
-    const rawFees = feeSnaps.flatMap(snap => snap.docs).map(d => {
-      const data = d.data();
-      return {
-        studentName: data.parentName as string,
-        amount: data.parentFee as number,
-        status: data.paymentStatus as string,
-        month: data.month as string,
-      };
+    const feeSnaps = await Promise.all(feeQueries);
+    const matchedFeeDocs = new Map<string, FirebaseFirestore.DocumentData>();
+    feeSnaps.forEach(snap => {
+      snap.docs.forEach(d => {
+        const data = d.data();
+        if (candidateFeeNames.has(normalizeName(data.parentName || ''))) {
+          matchedFeeDocs.set(d.id, data);
+        }
+      });
     });
-    const feeByStudent = new Map<string, { studentName: string; totalAmount: number; month: string; status: string }>();
+
+    // Aggregate per-student: if any matched fee is pending, sum only pending
+    // amounts as the due balance; otherwise aggregate paid/received entries.
+    const rawFees = Array.from(matchedFeeDocs.values()).map(data => ({
+      studentName: (data.parentName as string || '').trim(),
+      normKey: normalizeName(data.parentName || ''),
+      amount: (data.parentFee as number) || 0,
+      status: data.paymentStatus as string,
+      month: data.month as string,
+    }));
+
+    const pendingFeeMonths = Array.from(
+      new Set(rawFees.filter(f => f.status === 'pending').map(f => f.month).filter(Boolean))
+    );
+    const feeMonthLabel =
+      pendingFeeMonths.length > 0
+        ? pendingFeeMonths.join(', ')
+        : cycleMonths.join(', ');
+
+    const feeByStudent = new Map<
+      string,
+      { studentName: string; pendingAmount: number; paidAmount: number; hasPending: boolean; month: string; status: string }
+    >();
     rawFees.forEach(f => {
-      const existing = feeByStudent.get(f.studentName);
+      const existing = feeByStudent.get(f.normKey);
+      const isPending = f.status === 'pending';
       if (existing) {
-        existing.totalAmount += f.amount || 0;
-        if (f.status === 'pending') existing.status = 'pending';
+        if (isPending) {
+          existing.hasPending = true;
+          existing.pendingAmount += f.amount;
+          existing.status = 'pending';
+          existing.month = f.month;
+        } else {
+          existing.paidAmount += f.amount;
+        }
       } else {
-        feeByStudent.set(f.studentName, {
+        feeByStudent.set(f.normKey, {
           studentName: f.studentName,
-          totalAmount: f.amount || 0,
+          pendingAmount: isPending ? f.amount : 0,
+          paidAmount: isPending ? 0 : f.amount,
+          hasPending: isPending,
           month: f.month,
           status: f.status,
         });
@@ -346,8 +409,8 @@ export async function POST(req: NextRequest) {
     });
     const fees = Array.from(feeByStudent.values()).map(f => ({
       studentName: f.studentName,
-      amount: f.totalAmount,
-      status: f.status,
+      amount: f.hasPending ? f.pendingAmount : f.paidAmount,
+      status: f.hasPending ? 'pending' : f.status,
       month: f.month,
     }));
 
